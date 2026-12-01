@@ -564,7 +564,20 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    if crate::pool::give_back_on() {
+        // Keep tabled staging buffers for 15 s (5 s when staging blocks hold
+        // >128 MiB above live staged bytes) so sparse staging blocks can drain
+        // instead of staying pinned for 5 minutes.
+        let staging_reserved = crate::pool::memory()[1] << 20;
+        let staging_held = crate::pool::staged();
+        let cap = if staging_reserved > staging_held.saturating_add(128 << 20) {
+            5_000
+        } else {
+            15_000
+        };
+        idle_ms = idle_ms.min(cap);
+    }
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -1628,6 +1641,19 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
         memory as u64,
         layout.bytes_from(crate::resource::read_from(layout, first)),
     ))
+}
+
+/// Local (branch `i-tempo`): the staged resources and those the host wrote, read under one lock each, for a pass
+/// over many textures (the compaction scan) instead of two locks per texture.
+pub(crate) fn staged_and_host_written() -> (std::collections::HashSet<usize>, std::collections::HashSet<usize>) {
+    let staged = STAGING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|map| map.keys().copied().collect())
+        .unwrap_or_default();
+    let written = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    (staged, written)
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {

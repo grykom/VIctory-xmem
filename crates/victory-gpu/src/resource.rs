@@ -2175,17 +2175,16 @@ fn block_fates(
         .map(|block| (staying(block), block))
         .collect();
     whole.sort_unstable();
+    let bs = crate::pool::block_size();
     let mut back = 0u64;
     for (_, block) in whole {
         if back >= wanted_back {
             break;
         }
-        back += crate::pool::BLOCK;
+        back += bs;
         fate[block] = Fate::Emptied;
     }
-    let waited = wanted_back
-        .saturating_sub(back)
-        .div_ceil(crate::pool::BLOCK) as usize;
+    let waited = wanted_back.saturating_sub(back).div_ceil(bs) as usize;
     let mut pinned: Vec<(bool, u64, usize)> = (0..blocks.len())
         .filter(|&block| fate[block] == Fate::Kept)
         .filter_map(|block| {
@@ -2307,6 +2306,8 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    let bs = crate::pool::block_size();
+    let give_back = crate::pool::give_back_on();
     let (blocks, going) = crate::pool::texture_blocks();
     let open = room(memory);
     let keep = match memory {
@@ -2318,12 +2319,12 @@ pub(crate) fn let_go_idle() {
                     .flatten()
                     .filter(|b| b.draining && b.staying() == 0)
                     .count() as u64
-                    * crate::pool::BLOCK;
+                    * bs;
             let free = blocks
                 .iter()
                 .flatten()
                 .filter(|b| !b.draining)
-                .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
+                .map(|b| bs.saturating_sub(b.staying()))
                 .sum();
             crate::host::vram_plan(budget, used, targets_room_kept(), coming_back, free, open)
         }
@@ -2358,7 +2359,9 @@ pub(crate) fn let_go_idle() {
         cost
     };
     if keep.room == u64::MAX {
-        crate::pool::drain(&[]);
+        if !give_back {
+            crate::pool::drain(&[]);
+        }
         // While textures are kept for minutes, a part of them at each look,
         // the next one at the next: a play has over 100,000.
         const PART: usize = 8192;
@@ -2432,7 +2435,10 @@ pub(crate) fn let_go_idle() {
                 .and_then(|p| fate.get(p.block()).copied())
                 .unwrap_or(Fate::Kept)
         };
-        for i in idle.iter().filter(|i| fate_of(i) == Fate::Emptied) {
+        for i in idle.iter().filter(|i| {
+            let f = fate_of(i);
+            f == Fate::Emptied || (give_back && f == Fate::WaitedOut)
+        }) {
             if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
                 gone(host, i.at, 0);
             }
@@ -2467,6 +2473,9 @@ pub(crate) fn let_go_idle() {
         QUIET.store(if went == 0 { 3 } else { 0 }, Relaxed);
     }
     drop(all);
+    if give_back {
+        compact_texture_blocks(memory, keep.room == u64::MAX);
+    }
     if let Some(start) = measured {
         let whole_us = start.elapsed().as_micros() as u64;
         let [budget, used, ..] = memory.unwrap_or_default();
@@ -2502,6 +2511,452 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct CompactBlock {
+    staying: u64,
+    movable: u64,
+    max_piece: u64,
+    free: u64,
+    max_free: u64,
+    draining: bool,
+    ripe: bool,
+}
+
+/// Chooses the sparsest fully-movable texture blocks whose live contents can
+/// be relocated into the remaining non-draining ripe blocks while keeping at
+/// least `headroom` bytes free.
+#[cfg(any(windows, test))]
+fn compact_choice(
+    blocks: &[Option<CompactBlock>],
+    block_size: u64,
+    headroom: u64,
+    max_pick: usize,
+) -> Vec<usize> {
+    if block_size == 0 || max_pick == 0 {
+        return Vec::new();
+    }
+    let total_free: u64 = blocks
+        .iter()
+        .flatten()
+        .filter(|b| b.ripe)
+        .map(|b| b.free)
+        .sum();
+    if total_free < headroom.saturating_add(block_size) {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(bool, u64, usize)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let b = b.as_ref()?;
+            (b.staying > 0 && b.movable == b.staying && b.staying < block_size * 7 / 8)
+                .then_some((!b.draining, b.staying, i))
+        })
+        .collect();
+    candidates.sort_unstable();
+    let mut picked_mask = vec![false; blocks.len()];
+    let mut picked = Vec::new();
+    let mut moved_so_far = 0u64;
+    for (_, staying, idx) in candidates {
+        if picked.len() >= max_pick {
+            break;
+        }
+        let Some(cand) = blocks[idx] else {
+            continue;
+        };
+        let mut dest_free = 0u64;
+        let mut dest_max_hole = 0u64;
+        for (j, b) in blocks.iter().enumerate() {
+            if j == idx || picked_mask[j] {
+                continue;
+            }
+            let Some(b) = b else {
+                continue;
+            };
+            if b.ripe && !b.draining {
+                dest_free = dest_free.saturating_add(b.free);
+                dest_max_hole = dest_max_hole.max(b.max_free);
+            }
+        }
+        if cand.max_piece <= dest_max_hole
+            && dest_free >= moved_so_far.saturating_add(staying).saturating_add(headroom)
+        {
+            picked_mask[idx] = true;
+            picked.push(idx);
+            moved_so_far = moved_so_far.saturating_add(staying);
+        }
+    }
+    picked
+}
+
+/// Relocates live pooled textures out of the sparsest texture blocks into
+/// non-draining ripe blocks via a synchronous GPU-to-GPU copy, then remakes
+/// their descriptor slots so the emptied blocks can return VRAM to the driver.
+/// Called once per second from [`let_go_idle`] under `VICTORY_VRAM_GIVE_BACK=1`
+/// while the submission lock is held and no submissions are in flight.
+#[cfg(windows)]
+/// Local (branch `i-tempo`): where a compaction pass spends its time, logged when it takes over 5 ms.
+struct CompactTiming {
+    start: std::time::Instant,
+    scanned: Option<std::time::Instant>,
+    planned: Option<std::time::Instant>,
+    copied: Option<std::time::Instant>,
+    candidates: usize,
+    textures: usize,
+    bytes: u64,
+}
+
+impl Drop for CompactTiming {
+    fn drop(&mut self) {
+        let end = std::time::Instant::now();
+        let total = end - self.start;
+        if total < std::time::Duration::from_millis(5) {
+            return;
+        }
+        let ms = |a: Option<std::time::Instant>, b: Option<std::time::Instant>| match (a, b) {
+            (Some(a), Some(b)) => (b - a).as_secs_f64() * 1e3,
+            _ => 0.0,
+        };
+        let start = Some(self.start);
+        let scan = ms(start, self.scanned);
+        let plan = ms(self.scanned, self.planned);
+        let copy = ms(self.planned, self.copied);
+        let swap = ms(self.copied, Some(end));
+        tracing::info!(
+            total_ms = total.as_secs_f64() * 1e3,
+            scan_ms = scan,
+            make_ms = plan,
+            copy_ms = copy,
+            swap_ms = swap,
+            candidates = self.candidates,
+            textures = self.textures,
+            mb = self.bytes >> 20,
+            "vram give-back: compaction pass timing"
+        );
+    }
+}
+
+fn compact_texture_blocks(memory: Option<[u64; 4]>, clear_unpicked_drain: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut timing = CompactTiming {
+        start: std::time::Instant::now(),
+        scanned: None,
+        planned: None,
+        copied: None,
+        candidates: 0,
+        textures: 0,
+        bytes: 0,
+    };
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    use windows::core::Interface;
+
+    const GROW_HOLD_OFF_MS: u64 = 5_000;
+    const MIN_SLACK_BYTES: u64 = 256 << 20;
+    const HEADROOM_BYTES: u64 = 128 << 20;
+    const MAX_PICK_BLOCKS: usize = 16;
+    const NORMAL_BUDGET_BYTES: u64 = 32 << 20;
+    const TIGHT_BUDGET_BYTES: u64 = 64 << 20;
+    const BUDGET_COUNT: usize = 256;
+
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let now = crate::host::now_ms();
+    let last_grow = crate::pool::last_texture_grow_ms();
+    if last_grow != 0 && now.saturating_sub(last_grow) < GROW_HOLD_OFF_MS {
+        if clear_unpicked_drain {
+            crate::pool::drain(&[]);
+        }
+        return;
+    }
+
+    let bs = crate::pool::block_size();
+    let (blocks, _) = crate::pool::texture_blocks();
+    let free_info = crate::pool::texture_free_info();
+    let total_slack: u64 = blocks
+        .iter()
+        .flatten()
+        .map(|b| bs.saturating_sub(b.staying()))
+        .sum();
+    if total_slack < MIN_SLACK_BYTES {
+        if clear_unpicked_drain {
+            crate::pool::drain(&[]);
+        }
+        return;
+    }
+
+    struct Candidate {
+        at: usize,
+        block: usize,
+        piece_bytes: u64,
+        used_before: u64,
+        start_addr: u64,
+        placed: bool,
+    }
+
+    let mut per_block_movable = vec![0u64; blocks.len()];
+    let mut per_block_max_piece = vec![0u64; blocks.len()];
+    let mut candidates: Vec<Candidate> = Vec::new();
+    {
+        let _all = textures();
+        let members = sweep_members();
+        // Under the same locks, in the same order, as the per-texture calls they replace.
+        let (staged, written) = crate::texture::staged_and_host_written();
+        let (fresh, unseen) = crate::pool::fresh_and_unseen();
+        for &at in members.iter() {
+            // SAFETY: `at` is in `TEXTURES` under `textures()` lock.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0
+                || !fills(&r.desc)
+                || !crate::host::long_ago(used, 500, 2)
+                || written.contains(&at)
+                || staged.contains(&at)
+                || alias_of(at as This).is_some()
+            {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((h, None)) = made.as_ref() else {
+                continue;
+            };
+            let Some(piece) = h.piece else {
+                continue;
+            };
+            if !h.filled
+                || std::sync::Arc::strong_count(h) != 1
+                || h.ahead.load(Relaxed) == crate::texture::ahead::PENDING
+                || fresh.contains(&(h.texture.as_raw() as usize))
+                || unseen.contains(&(h.texture.as_raw() as usize))
+            {
+                continue;
+            }
+            let b = piece.block();
+            if b >= blocks.len() {
+                continue;
+            }
+            let len = piece.bytes();
+            per_block_movable[b] = per_block_movable[b].saturating_add(len);
+            per_block_max_piece[b] = per_block_max_piece[b].max(len);
+            candidates.push(Candidate {
+                at,
+                block: b,
+                piece_bytes: len,
+                used_before: used,
+                start_addr: r.data() as u64,
+                placed: r.host.placed.load(Relaxed),
+            });
+        }
+        timing.scanned = Some(std::time::Instant::now());
+        timing.candidates = candidates.len();
+    }
+
+    let summary: Vec<Option<CompactBlock>> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let s = (*s)?;
+            let (free, max_free, ripe) = free_info.get(i).copied().flatten().unwrap_or((0, 0, false));
+            Some(CompactBlock {
+                staying: s.staying(),
+                movable: per_block_movable[i],
+                max_piece: per_block_max_piece[i],
+                free,
+                max_free,
+                draining: s.draining,
+                ripe,
+            })
+        })
+        .collect();
+
+    let chosen = compact_choice(&summary, bs, HEADROOM_BYTES, MAX_PICK_BLOCKS);
+    if clear_unpicked_drain {
+        crate::pool::drain(&chosen);
+    } else {
+        crate::pool::drain_also(&chosen);
+    }
+    if chosen.is_empty() {
+        return;
+    }
+
+    let tight = memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85
+    });
+    let budget_bytes = if tight {
+        TIGHT_BUDGET_BYTES
+    } else {
+        NORMAL_BUDGET_BYTES
+    };
+    let mut chosen_rank = vec![usize::MAX; blocks.len()];
+    for (rank, &b) in chosen.iter().enumerate() {
+        chosen_rank[b] = rank;
+    }
+    let mut selected: Vec<Candidate> = candidates
+        .into_iter()
+        .filter(|c| chosen_rank[c.block] != usize::MAX)
+        .collect();
+    selected.sort_unstable_by_key(|c| (chosen_rank[c.block], c.piece_bytes));
+
+    struct Planned {
+        lease: Placed,
+        at: usize,
+        old: std::sync::Arc<HostTexture>,
+        new_tex: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        state: u32,
+        used_before: u64,
+        start_addr: u64,
+        placed: bool,
+        piece_bytes: u64,
+    }
+
+    let mut planned: Vec<Planned> = Vec::new();
+    let mut planned_bytes = 0u64;
+    {
+        let all = textures();
+        for cand in selected {
+            if planned.len() >= BUDGET_COUNT || planned_bytes >= budget_bytes {
+                break;
+            }
+            if !all.contains(&cand.at) {
+                continue;
+            }
+            let Some(lease) = Placed::try_retain(cand.at as This) else {
+                continue;
+            };
+            // SAFETY: retained via `Placed` and present in `TEXTURES`.
+            let r = unsafe { &*(cand.at as *const Resource) };
+            let old = {
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((h, None)) = made.as_ref() else {
+                    continue;
+                };
+                if !h.filled
+                    || std::sync::Arc::strong_count(h) != 1
+                    || h.ahead.load(Relaxed) == crate::texture::ahead::PENDING
+                    || r.host.used.load(Relaxed) != cand.used_before
+                    || crate::texture::is_staged(cand.at as This)
+                {
+                    continue;
+                }
+                h.clone()
+            };
+            // SAFETY: live D3D12 texture.
+            let desc = unsafe { old.texture.GetDesc() };
+            let state = old.state.load(Relaxed);
+            // SAFETY: valid description copied from a live pooled texture.
+            let Some(new_tex) = (unsafe {
+                crate::pool::texture_for_compact(
+                    &host.device,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )
+            }) else {
+                break;
+            };
+            crate::host::name(&new_tex, || {
+                format!(
+                    "texture {}x{} f{} (compacted)",
+                    desc.Width, desc.Height, desc.Format.0
+                )
+            });
+            planned_bytes = planned_bytes.saturating_add(cand.piece_bytes);
+            planned.push(Planned {
+                lease,
+                at: cand.at,
+                old,
+                new_tex,
+                state,
+                used_before: cand.used_before,
+                start_addr: cand.start_addr,
+                placed: cand.placed,
+                piece_bytes: cand.piece_bytes,
+            });
+        }
+    }
+    timing.planned = Some(std::time::Instant::now());
+    timing.textures = planned.len();
+    timing.bytes = planned_bytes;
+    if planned.is_empty() {
+        return;
+    }
+
+    let pairs: Vec<_> = planned
+        .iter()
+        .map(|p| (&p.old.texture, &p.new_tex, p.state))
+        .collect();
+    if !host.copy_textures_sync(&pairs) {
+        return;
+    }
+    timing.copied = Some(std::time::Instant::now());
+
+    let mut relocated: Vec<(usize, u64, u32)> = Vec::new();
+    let mut moved_count = 0u64;
+    let mut moved_bytes = 0u64;
+    for p in planned {
+        let _keep_alive = p.lease;
+        // SAFETY: `p.lease` holds a COM reference to `Resource`.
+        let r = unsafe { &*(p.at as *const Resource) };
+        let swapped = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let still_valid = made.as_ref().is_some_and(|(cur, twin)| {
+                twin.is_none()
+                    && std::sync::Arc::ptr_eq(cur, &p.old)
+                    && std::sync::Arc::strong_count(cur) == 2
+                    && r.host.used.load(Relaxed) == p.used_before
+                    && cur.ahead.load(Relaxed) != crate::texture::ahead::PENDING
+                    && !crate::texture::is_staged(p.at as This)
+            });
+            if !still_valid {
+                false
+            } else {
+                let mut new_host = HostTexture::new(p.new_tex, p.state);
+                new_host.base = p.old.base;
+                new_host.filled = p.old.filled;
+                new_host
+                    .ahead
+                    .store(p.old.ahead.load(Relaxed), Relaxed);
+                new_host
+                    .grown
+                    .store(p.old.grown.load(Relaxed), Relaxed);
+                if let Some(held) = *p.old.holds.lock().unwrap_or_else(|e| e.into_inner()) {
+                    *new_host.holds.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
+                }
+                if new_host.filled {
+                    KINDS[0].fetch_add(1, Relaxed);
+                    KINDS[1].fetch_add(new_host.bytes, Relaxed);
+                }
+                *made = Some((std::sync::Arc::new(new_host), None));
+                true
+            }
+        };
+        if swapped {
+            let old_raw = p.old.texture.as_raw() as usize;
+            let expected_refs = crate::host::references(&p.old.texture).saturating_sub(1);
+            crate::pool::leaving(&p.old.texture);
+            REPLACED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((crate::host::moment(), (p.old, None)));
+            if expected_refs > 0 {
+                relocated.push((
+                    old_raw,
+                    if p.placed { p.start_addr } else { 0 },
+                    expected_refs,
+                ));
+            }
+            moved_count += 1;
+            moved_bytes = moved_bytes.saturating_add(p.piece_bytes);
+        }
+    }
+    if !relocated.is_empty() {
+        crate::descriptor::remake_relocated(&relocated);
+    }
+    if moved_count > 0 {
+        crate::pool::note_compacted(moved_count, moved_bytes);
     }
 }
 
@@ -3290,6 +3745,10 @@ impl Placed {
     pub(crate) fn retain(this: This) -> Self {
         object::add_ref(this);
         Self(this as usize)
+    }
+
+    pub(crate) fn try_retain(this: This) -> Option<Self> {
+        object::try_add_ref(this).then_some(Self(this as usize))
     }
 
     pub(crate) fn for_upload(this: This) -> Option<Self> {
@@ -4999,5 +5458,44 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(
             more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn compact_choice_picks_sparsest_fully_movable_with_headroom() {
+        const BS: u64 = 16 << 20;
+        const HR: u64 = 32 << 20;
+        let mk = |staying_mb: u64, movable_mb: u64, max_piece_mb: u64, draining: bool| {
+            let staying = staying_mb << 20;
+            let free = BS - staying;
+            Some(CompactBlock {
+                staying,
+                movable: movable_mb << 20,
+                max_piece: max_piece_mb << 20,
+                free,
+                max_free: free,
+                draining,
+                ripe: true,
+            })
+        };
+        let blocks = vec![
+            mk(12, 12, 2, false), // 0: mostly full (4 MB free)
+            mk(2, 2, 1, false),   // 1: very sparse, movable (14 MB free)
+            mk(3, 2, 1, false),   // 2: partially unmovable -> must NOT be picked
+            mk(4, 4, 2, true),    // 3: already draining, movable -> picked FIRST
+            mk(6, 6, 10, false),  // 4: max_piece 10 MB > max hole elsewhere (14 MB? wait: if 1 picked, max hole is 13 MB in #2? let's make max_piece 15 MB)
+            mk(8, 8, 2, false),   // 5: 8 MB free
+            mk(8, 8, 2, false),   // 6: 8 MB free
+            mk(8, 8, 2, false),   // 7: 8 MB free
+            mk(8, 8, 2, false),   // 8: 8 MB free
+        ];
+        // Make block 4's largest piece exceed every remaining block's max_free.
+        let mut blocks = blocks;
+        blocks[4].as_mut().unwrap().max_piece = 15 << 20;
+        let picked = compact_choice(&blocks, BS, HR, 8);
+        assert!(picked.contains(&3), "draining movable block picked first");
+        assert!(picked.contains(&1), "sparsest movable block picked");
+        assert!(!picked.contains(&2), "block with unmovable bytes skipped");
+        assert!(!picked.contains(&4), "block with oversized piece skipped");
+        assert_eq!(picked[0], 3, "already-draining block prioritized");
     }
 }

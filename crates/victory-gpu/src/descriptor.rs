@@ -408,6 +408,45 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Remakes every host descriptor slot currently holding one of the relocated
+/// textures `(old_raw_ptr, placed_start, expected_refs)` so the slots point at
+/// the compacted host copy and retire their references to the old one.
+#[cfg(windows)]
+pub(crate) fn remake_relocated(relocated: &[(usize, u64, u32)]) -> usize {
+    if relocated.is_empty() {
+        return 0;
+    }
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let hosts: Vec<&host::HostHeap> = heaps
+        .iter()
+        // SAFETY: registered heaps are live (removed when dropped).
+        .map(|&(_, _, at)| unsafe { &*(at as *const Heap) })
+        .filter(|heap| !heap.samplers())
+        .filter_map(|heap| heap.host.get()?.as_ref())
+        .collect();
+    if hosts.is_empty() {
+        return 0;
+    }
+    let mut counts = vec![0u32; relocated.len()];
+    let mut total = 0usize;
+    for host in &hosts {
+        total += host.remake_relocated_placed(relocated, &mut counts);
+    }
+    let remaining: std::collections::HashSet<usize> = relocated
+        .iter()
+        .zip(&counts)
+        .filter_map(|(&(old_raw, _, expected), &found)| (found < expected).then_some(old_raw))
+        .collect();
+    if !remaining.is_empty() {
+        for host in &hosts {
+            total += host.remake_relocated_scan(&remaining);
+        }
+    }
+    total
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

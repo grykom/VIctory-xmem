@@ -2376,6 +2376,92 @@ impl HostHeap {
         remade
     }
 
+    /// Fast path for [`crate::descriptor::remake_relocated`]: updates slots
+    /// indexed by `placed.slots_at(start)` that currently keep `old_raw`.
+    pub(crate) fn remake_relocated_placed(
+        &self,
+        relocated: &[(usize, u64, u32)],
+        counts: &mut [u32],
+    ) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let mut remade = 0usize;
+        for (idx, &(old_raw, start, _)) in relocated.iter().enumerate() {
+            if start == 0 {
+                continue;
+            }
+            let slots = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                placed.slots_at(start)
+            };
+            for slot in slots {
+                if self.remake_slot_if_kept(slot, old_raw) {
+                    counts[idx] += 1;
+                    remade += 1;
+                }
+            }
+        }
+        remade
+    }
+
+    /// Fallback scan for [`crate::descriptor::remake_relocated`]: catches
+    /// non-placed `View::Shader` and `stand_in` slots keeping any `old_raw` in
+    /// `remaining`. Checks `self.kept` before locking `self.made` to preserve
+    /// lock ordering (`made` -> `kept`).
+    pub(crate) fn remake_relocated_scan(
+        &self,
+        remaining: &std::collections::HashSet<usize>,
+    ) -> usize {
+        use windows::core::Interface;
+        if self.sampler || remaining.is_empty() {
+            return 0;
+        }
+        let mut remade = 0usize;
+        for slot in 0..self.count {
+            let hit = self
+                .kept
+                .get(slot as usize)
+                .and_then(|m| {
+                    m.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|r| r.as_raw() as usize)
+                });
+            if let Some(old_raw) = hit
+                && remaining.contains(&old_raw)
+                && self.remake_slot_if_kept(slot, old_raw)
+            {
+                remade += 1;
+            }
+        }
+        remade
+    }
+
+    fn remake_slot_if_kept(&self, slot: u32, old_raw: usize) -> bool {
+        use windows::core::Interface;
+        let _made = self.made.lock(slot);
+        let matches = self
+            .kept_in(slot)
+            .is_some_and(|r| r.as_raw() as usize == old_raw);
+        if !matches {
+            return false;
+        }
+        let Some(key) = self.made.get(slot).filter(|&k| k != 0) else {
+            return false;
+        };
+        let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+            return false;
+        };
+        if let Some(kept) = make_descriptor(&view, self.at(slot), self.twin(slot), true) {
+            self.put(slot);
+            self.keep(slot, kept);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The memory of the texture title slot `index` views is not mapped
     /// (any more): a host slot made from it becomes null again, so that
     /// the host copy can be let go (`crate::resource::let_go_idle`; a slot

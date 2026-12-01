@@ -3671,6 +3671,86 @@ impl Host {
             .push(plan.list);
     }
 
+    /// Copies a batch of pooled textures GPU-to-GPU (`old -> new`, where each
+    /// `new` was created in `COPY_DEST` and `old` is in `state`) on the direct
+    /// queue and waits for completion. Called only from [`sweep`] while the
+    /// submission lock is held and no submissions are in flight.
+    pub(crate) fn copy_textures_sync(
+        &self,
+        pairs: &[(&ID3D12Resource, &ID3D12Resource, u32)],
+    ) -> bool {
+        if pairs.is_empty() {
+            return true;
+        }
+        struct Copier {
+            allocator: ID3D12CommandAllocator,
+            list: ID3D12GraphicsCommandList,
+            fence: ID3D12Fence,
+            value: u64,
+        }
+        // SAFETY: accessed only under the static Mutex.
+        unsafe impl Send for Copier {}
+        static COPIER: OnceLock<Option<Mutex<Copier>>> = OnceLock::new();
+        let Some(copier) = COPIER.get_or_init(|| {
+            let (allocator, list) = self.make_prelude()?;
+            // SAFETY: plain fence creation on a live device.
+            let fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(Mutex::new(Copier {
+                allocator,
+                list,
+                fence,
+                value: 0,
+            }))
+        }) else {
+            return false;
+        };
+        let mut copier = copier.lock().unwrap_or_else(|e| e.into_inner());
+        let copy_src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let copy_dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        let mut pre = Vec::with_capacity(pairs.len());
+        let mut post = Vec::with_capacity(pairs.len() * 2);
+        for &(old, new, state) in pairs {
+            let st = D3D12_RESOURCE_STATES(state as i32);
+            if st != copy_src {
+                pre.push(self::transition(old, st, copy_src));
+                post.push(self::transition(old, copy_src, st));
+            }
+            if st != copy_dst {
+                post.push(self::transition(new, copy_dst, st));
+            }
+        }
+        // SAFETY: `copier`'s previous run completed on `copier.fence`; all
+        // resources in `pairs` stay alive across the wait.
+        let ran: windows::core::Result<()> = unsafe {
+            (|| {
+                copier.allocator.Reset()?;
+                copier.list.Reset(&copier.allocator, None)?;
+                if !pre.is_empty() {
+                    copier.list.ResourceBarrier(&pre);
+                }
+                for &(old, new, _) in pairs {
+                    copier.list.CopyResource(new, old);
+                }
+                if !post.is_empty() {
+                    copier.list.ResourceBarrier(&post);
+                }
+                copier.list.Close()?;
+                self.queue.ExecuteCommandLists(&[Some(copier.list.cast()?)]);
+                copier.value += 1;
+                self.queue.Signal(&copier.fence, copier.value)?;
+                copier
+                    .fence
+                    .SetEventOnCompletion(copier.value, HANDLE::default())?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = ran {
+            tracing::warn!(error = %e, count = pairs.len(), "vram give-back: texture compaction copy failed");
+            return false;
+        }
+        true
+    }
+
     /// On the thread that lands flights ([`relay_worker`]): `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// In the line's order: each flight's read-backs, its bottom-of-pipe
