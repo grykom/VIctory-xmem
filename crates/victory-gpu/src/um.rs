@@ -246,6 +246,15 @@ static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
+/// `VICTORY_CARD_KEPT_MB` (local switch, branch `i-tempo`): what the title's room leaves of the
+/// card for everything else; unset, [`CARD_KEPT_FOR_HOST`].
+fn card_kept_for_host() -> u64 {
+    std::env::var("VICTORY_CARD_KEPT_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(CARD_KEPT_FOR_HOST, |mb| mb << 20)
+}
+
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static WANTED: AtomicU64 = AtomicU64::new(0);
@@ -510,7 +519,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     Some((
         kind as u32,
         reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .saturating_sub(card_kept_for_host())
             .max(CARD_FOR_TITLE_AT_LEAST),
     ))
 }

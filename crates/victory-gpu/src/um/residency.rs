@@ -16,6 +16,41 @@ const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
 const MOST: usize = 128;
+
+/// Local switches (branch `i-tempo`, not upstream): the pace and the patience of the mover, read once.
+/// Unset, each is the constant above. `VICTORY_PAGES_WAVE` ticks of 200 ms between moves,
+/// `VICTORY_PAGES_MOST` pages a move, `VICTORY_PAGES_WARM` hits before a page goes up,
+/// `VICTORY_PAGES_PROBATION` ticks a page taken from the processor waits.
+struct Knobs {
+    wave: u64,
+    most: usize,
+    warm: u8,
+    probation: u8,
+}
+
+fn knobs() -> &'static Knobs {
+    static K: OnceLock<Knobs> = OnceLock::new();
+    K.get_or_init(|| {
+        fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
+            std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+        }
+        let k = Knobs {
+            wave: var("VICTORY_PAGES_WAVE", WAVE).max(1),
+            most: var("VICTORY_PAGES_MOST", MOST).max(1),
+            warm: var("VICTORY_PAGES_WARM", WARM).max(1),
+            probation: var("VICTORY_PAGES_PROBATION", PROBATION),
+        };
+        tracing::info!(
+            wave_ticks = k.wave,
+            most_pages = k.most,
+            warm_hits = k.warm,
+            probation_ticks = k.probation,
+            mb_per_second = (k.most as f64 * 64.0 / 1024.0) / (k.wave as f64 * TICK.as_secs_f64()),
+            "page residency pace"
+        );
+        k
+    })
+}
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -390,7 +425,7 @@ fn strike(paged: &Paged, index: usize) {
         Ordering::Release,
     );
     paged.quiet[index].store(
-        (u32::from(PROBATION) << strikes.min(5)).min(255) as u8,
+        (u32::from(knobs().probation) << strikes.min(5)).min(255) as u8,
         Ordering::Release,
     );
     count(STRUCK, 1);
@@ -508,7 +543,7 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
+    let want_seen = ticks.is_multiple_of(knobs().wave) && !pressed && moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -532,13 +567,13 @@ fn tick(ticks: u64) {
                 continue;
             }
             let hits = paged.hits[index].load(Ordering::Relaxed);
-            if age > 1 || hits < WARM {
+            if age > 1 || hits < knobs().warm {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                 }
                 if want_seen
                     && !combined
-                    && seen.len() < MOST
+                    && seen.len() < knobs().most
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)
@@ -573,7 +608,7 @@ fn tick(ticks: u64) {
                             lazy::state(view) != lazy::Kind::Real || crate::watch::retire(view)
                         }) {
                             paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
-                            paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                            paged.quiet[index].store(knobs().probation, Ordering::Relaxed);
                             count(RETIRINGS, 1);
                         }
                     }
@@ -587,10 +622,10 @@ fn tick(ticks: u64) {
             });
         }
     }
-    if !ticks.is_multiple_of(WAVE) {
+    if !ticks.is_multiple_of(knobs().wave) {
         return;
     }
-    let mut budget = MOST;
+    let mut budget = knobs().most;
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
     let mut planned = |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
         let runs = runs(moves, most.min(*budget));
@@ -645,7 +680,7 @@ fn tick(ticks: u64) {
                     && !card
                 {
                     paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
-                    paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                    paged.quiet[index].store(knobs().probation, Ordering::Relaxed);
                 }
                 for view in paged.views_of(index) {
                     lazy::moves(view);
