@@ -50,6 +50,9 @@ struct Paged {
     flags: Box<[AtomicU8]>,
     quiet: Box<[AtomicU8]>,
     views: Box<[AtomicU32]>,
+    /// When the page last went up, in tenths of a second since the first
+    /// move (+1, so 0 is "not up by us"); `SEEN_UP` marks the `seen` source.
+    up_at: Box<[AtomicU32]>,
 }
 
 impl Paged {
@@ -82,6 +85,33 @@ static BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
+}
+
+// How long pages stayed on the card before going down: rows cold, room,
+// touched, and (any reason) pages that came from the `seen` source;
+// columns up to 1 s, 5 s, 30 s, 120 s, longer.
+const SEEN_UP: u32 = 1 << 31;
+const AFTER: [u32; 4] = [10, 50, 300, 1200];
+static RETURNS: [AtomicU64; 4 * 5] = [const { AtomicU64::new(0) }; 4 * 5];
+
+fn tenths() -> u32 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let tenths = START.get_or_init(Instant::now).elapsed().as_millis() / 100;
+    (tenths as u32).min(SEEN_UP - 2) + 1
+}
+
+fn went_down(up_at: u32, why: usize) {
+    let stayed = tenths().saturating_sub(up_at & !SEEN_UP);
+    let column = AFTER.iter().take_while(|&&a| stayed > a).count();
+    let row = match why {
+        DOWN_COLD => 0,
+        DOWN_ROOM => 1,
+        _ => 2,
+    };
+    RETURNS[row * 5 + column].fetch_add(1, Ordering::Relaxed);
+    if up_at & SEEN_UP != 0 {
+        RETURNS[3 * 5 + column].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn pool(id: usize) -> Option<Arc<Paged>> {
@@ -119,6 +149,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
             .collect(),
         quiet: bytes_of(pages),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
+        up_at: (0..pages).map(|_| AtomicU32::new(0)).collect(),
     });
     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
     if pools.len() <= id {
@@ -244,7 +275,7 @@ pub(crate) fn fresh(key: u64) -> bool {
         && SEEN[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
-fn placed(paged: &Paged, index: usize, card: bool) {
+fn placed(paged: &Paged, index: usize, card: bool, why: usize) {
     let was = if card {
         paged.flags[index].fetch_or(ON_CARD, Ordering::AcqRel)
     } else {
@@ -252,6 +283,15 @@ fn placed(paged: &Paged, index: usize, card: bool) {
     };
     if (was & ON_CARD != 0) == card {
         return;
+    }
+    if card {
+        let source = if why == UP_SEEN { SEEN_UP } else { 0 };
+        paged.up_at[index].store(tenths() | source, Ordering::Relaxed);
+    } else {
+        let up_at = paged.up_at[index].swap(0, Ordering::Relaxed);
+        if up_at != 0 {
+            went_down(up_at, why);
+        }
     }
     let bytes = paged.page_bytes(index);
     if card {
@@ -276,7 +316,7 @@ fn kick() {
     }
 }
 
-fn place(paged: &Paged, first: usize, n: usize, card: bool, later: bool) -> bool {
+fn place(paged: &Paged, first: usize, n: usize, card: bool, later: bool, why: usize) -> bool {
     let Some(um) = get() else {
         return false;
     };
@@ -289,7 +329,7 @@ fn place(paged: &Paged, first: usize, n: usize, card: bool, later: bool) -> bool
         return false;
     }
     for index in first..first + n {
-        placed(paged, index, card);
+        placed(paged, index, card, why);
     }
     true
 }
@@ -620,7 +660,7 @@ fn tick(ticks: u64) {
             let Some(paged) = by_id(id) else {
                 continue;
             };
-            if !place(paged, first, n, card, true) {
+            if !place(paged, first, n, card, true, what) {
                 continue;
             }
             moved += n as u64;
@@ -628,7 +668,9 @@ fn tick(ticks: u64) {
             if card && !paged.combined.load(Ordering::Relaxed) {
                 for index in first..first + n {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
-                    if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
+                    if touched_by_processor(paged, index)
+                        && place(paged, index, 1, false, true, DOWN_TOUCHED)
+                    {
                         count(DOWN_TOUCHED, 1);
                         strike(paged, index);
                     }
@@ -667,6 +709,25 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+}
+
+pub(super) fn returns_line() -> Option<String> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let row = |r: usize| {
+        (0..5)
+            .map(|c| RETURNS[r * 5 + c].load(Ordering::Relaxed).to_string())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    Some(format!(
+        "page returns (pages down after <=1 s/<=5 s/<=30 s/<=120 s/longer on the card): cold {}, room {}, touched by the processor {}; of them from the seen source {}",
+        row(0),
+        row(1),
+        row(2),
+        row(3),
+    ))
 }
 
 pub(super) fn line() -> Option<String> {
